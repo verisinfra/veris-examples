@@ -1,129 +1,76 @@
 /**
- * Veris Compare - standalone face similarity example
+ * Veris Compare: match two faces from your own server.
  *
- * This example shows three common patterns:
- *   1. Compare two local image files
- *   2. Compare from base64 (e.g. images from a database)
- *   3. Express.js endpoint that accepts two image uploads
- *
- * No mobile SDK needed - this is pure server-side.
+ *   node index.js selfie.jpg id_photo.jpg   compare two files
+ *   node index.js server                    start POST /compare and GET /quota
  */
-
-require('dotenv').config();
-const { VerisCompare, VerisError } = require('veris-node-sdk');
+require('dotenv').config({ quiet: true });
+const { readFile } = require('node:fs/promises');
 const express = require('express');
 const multer = require('multer');
-const fs = require('fs');
+const { VerisCompare, VerisError } = require('./veris-compare');
 
-const veris = new VerisCompare({
-  apiKey: process.env.VERIS_API_KEY,
-});
+const veris = new VerisCompare({ licenseKey: process.env.VERIS_LICENSE_KEY });
 
-// -------------------------------------------------------------------
-// Pattern 1: Script - compare two local files and print the result
-// -------------------------------------------------------------------
-async function runScriptExample() {
-  console.log('Comparing faces...\n');
-
-  try {
-    const result = await veris.compareFiles({
-      captured: './sample-images/selfie.jpg',
-      reference: './sample-images/id_photo.jpg',
-    });
-
-    console.log('Result:');
-    console.log(`  Match:      ${result.match}`);
-    console.log(`  Confidence: ${result.confidence.toFixed(1)}%`);
-    console.log(`  Distance:   ${result.distance}`);
-    console.log(`  Quota left: ${result.quotaRemaining}`);
-  } catch (err) {
-    if (err instanceof VerisError) {
-      if (err.code === 'FACE_NOT_DETECTED') {
-        console.error('No face detected in one or both images');
-      } else {
-        console.error(`Veris error: ${err.code} - ${err.message}`);
-      }
-    } else {
-      throw err;
-    }
-  }
+async function compareFiles(capturedPath, referencePath) {
+  const [captured, reference] = await Promise.all([readFile(capturedPath), readFile(referencePath)]);
+  const result = await veris.compare({ captured, reference });
+  console.log(`Recommendation: ${result.recommendation}`);
+  console.log(`Confidence:     ${result.confidence}% (match from ${result.threshold}%)`);
+  console.log(`Flags:          ${result.flags.join(', ') || 'none'}`);
+  console.log(`Quota left:     ${result.quota_remaining}`);
 }
 
-// -------------------------------------------------------------------
-// Pattern 2: Compare from base64 (e.g. images loaded from a database)
-// -------------------------------------------------------------------
-async function compareFromBase64(capturedB64, referenceB64) {
-  const result = await veris.compareBase64({ capturedB64, referenceB64 });
-  return {
-    match: result.match,
-    confidence: result.confidence,
-  };
-}
-
-// -------------------------------------------------------------------
-// Pattern 3: Express API - POST /compare with two image file uploads
-// -------------------------------------------------------------------
 const app = express();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
 
-app.post('/compare', upload.fields([
-  { name: 'captured', maxCount: 1 },
-  { name: 'reference', maxCount: 1 },
-]), async (req, res) => {
-  const capturedFile = req.files?.['captured']?.[0];
-  const referenceFile = req.files?.['reference']?.[0];
-
-  if (!capturedFile || !referenceFile) {
-    return res.status(400).json({ error: 'Both captured and reference images are required' });
-  }
-
-  try {
-    const result = await veris.compareBuffers({
-      captured: capturedFile.buffer,
-      reference: referenceFile.buffer,
-    });
-
-    res.json({
-      match: result.match,
-      confidence: result.confidence,
-      quotaRemaining: result.quotaRemaining,
-    });
-  } catch (err) {
-    if (err instanceof VerisError) {
-      const status = {
-        FACE_NOT_DETECTED: 422,
-        QUOTA_EXCEEDED: 429,
-        RATE_LIMITED: 429,
-        SUBSCRIPTION_INACTIVE: 402,
-        COMPARE_NOT_IN_PLAN: 403,
-        SANDBOX_COMPARE_LIMIT_REACHED: 403,
-      }[err.code] ?? 500;
-
-      return res.status(status).json({ error: err.code, message: err.message });
+// Put your own sign-in check in front of these routes before you use them for real.
+app.post('/compare', upload.fields([{ name: 'captured', maxCount: 1 }, { name: 'reference', maxCount: 1 }]),
+  async (req, res) => {
+    const captured = req.files?.captured?.[0];
+    const reference = req.files?.reference?.[0];
+    if (!captured || !reference) {
+      return res.status(400).json({ error: 'Send both images: captured and reference' });
     }
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
+    try {
+      const { recommendation, confidence, flags } = await veris.compare({
+        captured: captured.buffer,
+        reference: reference.buffer,
+      });
+      res.json({ recommendation, confidence, flags });
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
 
 app.get('/quota', async (req, res) => {
   try {
-    const quota = await veris.getQuota();
-    res.json(quota);
+    const { used, remaining, period_end } = await veris.quota();
+    res.json({ used, remaining, resetsAt: period_end });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to fetch quota' });
+    sendError(res, err);
   }
 });
 
-// Run as script if called directly, otherwise export for use as a module
-if (require.main === module) {
-  const args = process.argv.slice(2);
+function sendError(res, err) {
+  if (err instanceof VerisError) return res.status(err.status).json({ error: err.code });
+  console.error(err);
+  res.status(502).json({ error: 'COMPARE_UNREACHABLE' });
+}
 
-  if (args[0] === 'server') {
+if (require.main === module) {
+  const [first, second] = process.argv.slice(2);
+  if (first === 'server') {
     const port = process.env.PORT || 3000;
-    app.listen(port, () => console.log(`Compare server running on port ${port}`));
+    app.listen(port, () => console.log(`Listening on http://localhost:${port}`));
+  } else if (first && second) {
+    compareFiles(first, second).catch((err) => {
+      console.error(err instanceof VerisError ? `Veris error: ${err.code}` : err.message);
+      process.exitCode = 1;
+    });
   } else {
-    runScriptExample();
+    console.log('Usage: node index.js <selfie.jpg> <id_photo.jpg>   or   node index.js server');
   }
 }
 
-module.exports = { compareFromBase64, app };
+module.exports = { app };
